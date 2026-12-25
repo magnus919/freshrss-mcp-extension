@@ -1,10 +1,10 @@
 # FreshRSS MCP extension
 
 A [Model Context Protocol](https://modelcontextprotocol.io/) server that runs *inside* FreshRSS.
-It is an ordinary PHP system extension: no sidecar, no second container, no extra database. An MCP
+It is an ordinary PHP system extension: no sidecar or second container. An MCP
 client that speaks Streamable HTTP can list the feeds, pull the unread queue, run a search, and read
-one article. Everything is read-only, and everything is scoped to the user whose API password the
-client was given.
+one article. Feed access is read-only and scoped to the user whose API password the client was given.
+The optional event service keeps its own small, account-scoped delivery database.
 
 It answers both eras of the protocol on the one URL: revision **2026-07-28**, where every request
 carries its own version and there is no handshake, and the earlier handshake revisions back to
@@ -70,7 +70,8 @@ A bare-metal install is the same copy into `<install>/extensions/`, followed by
 3. **Settings → Profile → API** → set an **API password** for the account the agent will use. It is
    separate from the login password.
 
-The extension has no settings of its own: nothing to fill in beyond those three. If it does not
+For the original read-only tools there are no further settings. Optional event delivery requires
+explicit administrator configuration. If it does not
 appear on the Extensions page, FreshRSS cannot read the folder — check the name (`xExtension-MCP`)
 and that `metadata.json` parses.
 
@@ -85,6 +86,63 @@ cannot keep a query string. Replies are plain `application/json`; the optional S
 used, and the server keeps no session, so any single request can hit any worker. An `Accept` header
 that rules JSON out (a client insisting on `text/event-stream`, say) gets `406` instead of a body it
 said it did not want.
+
+## Optional MCP Events (webhook delivery)
+
+FreshRSS 1.31.1 or newer can expose the `article.created` event over MCP
+Events, including to compatible ChatGPT Dots and other clients. The
+existing five feed triage tools remain read-only and unchanged. An event
+contains the committed article ID, feed ID, category ID and title, not
+the article body. Use `get_article` for details. Feed contents and
+titles remain untrusted data.
+
+Events are disabled by default. To opt in, the server administrator
+must configure the same environment variables in the PHP web process
+and the scheduled FreshRSS feed refresh process:
+
+| Variable | Purpose |
+| --- | --- |
+| `FRESHRSS_MCP_EVENTS_ENABLED=1` | Enable event discovery and refresh hooks. |
+| `FRESHRSS_MCP_EVENTS_CALLBACK_HOSTS` | Comma-separated exact HTTPS callback hostnames approved by the administrator; no wildcard. |
+
+Determine the callback hostname from your trusted MCP client's documented
+subscription configuration and approve that exact public host before
+enabling delivery. Do not add arbitrary destinations or network-internal
+services. This extension uses the FreshRSS API credentials for
+subscription ownership. Give the client only an account whose feeds it
+should be allowed to monitor. The opt-in also requires PHP cURL and PDO
+SQLite; installations lacking those prerequisites or the post-commit
+hook advertise only the existing tools.
+
+The plugin's MCP endpoint supports event discovery, subscription/refresh
+and unsubscription following the
+[MCP Events webhook integration](https://developers.openai.com/plugins/build/mcp-events).
+Choose all new articles for the authenticated account, or filter by one
+feed ID **or** category ID from `list_feeds`. A subscription is activated
+only after a signed callback challenge is returned successfully. Callbacks
+use HTTPS, a validated public destination, verified TLS certificates,
+no redirect or outbound proxy, and Standard Webhooks signatures. Secrets
+are never included in feed data or logs.
+
+A prospective new article ID is staged before insert. The post-commit
+refresh hook checks that the corresponding FreshRSS entry is visible
+before it queues its event; changes to previously known articles do not
+generate new events. Persistent state is stored in a private,
+owner-only SQLite database under the account's extension data directory,
+separate from the feed database. The callback signing secret is stored
+there and should be protected like existing FreshRSS credentials.
+
+Delivery is at-least-once within the queue's retry limits, so consumers
+should deduplicate stable event IDs. Delivery is bounded to avoid
+monopolizing a feed refresh. Unsuccessful transient deliveries are retried
+on future refreshes with backoff, up to eight attempts. A 410 removes the
+subscription, while permanent failures and exhausted retries drop the
+corresponding event. Subscriptions expire after at most 24 hours unless
+refreshed, and new subscriptions start at enrollment rather than backfill
+old feeds. Credential changes invalidate queued delivery. This first
+version does not advertise historical replay, and delivery waits for the
+next scheduled refresh if a retry is due; keep the normal FreshRSS
+refresh scheduler enabled. Disabling events stops queue processing.
 
 ## Credentials
 
@@ -282,9 +340,9 @@ time, and `get_article` only for the items worth reading in full."*
 ## Read-only, on purpose
 
 There is no tool that marks anything read, stars it, adds a feed, or deletes anything. Triage is
-useful; an agent that can silently empty an inbox is not. Nothing here calls a write path, and the
-tools only ever go through the same DAOs the web reader uses, so a client sees exactly what that user
-would see when logged in.
+useful; an agent that can silently empty an inbox is not. No MCP method writes to FreshRSS feed or article state, and the tools only ever go through
+the same DAOs the web reader uses, so a client sees exactly what that user would see when logged in.
+Event subscriptions write only their own optional delivery state.
 
 ## Security notes
 
@@ -296,7 +354,7 @@ would see when logged in.
   looks like a secret is written there: usernames appear only where FreshRSS itself would name them.
 * No CSRF token and no cookie is involved: the endpoint is a plain authenticated API, and it answers
   `405` to anything but POST.
-* **`fetch_full_content` is the one outbound request.** FreshRSS fetches the article page and extracts
+* **`fetch_full_content` is the only outbound request made by an article tool.** FreshRSS fetches the article page and extracts
   the text with the feed's article CSS selector, so it works only for feeds that have one set; any
   other feed gets a refusal that says so. The URL comes from a feed rather than from us, so it is
   checked first: `http` and `https` only, no credentials in the URL, and every address the host
@@ -329,6 +387,9 @@ xExtension-MCP/
     ├── Query.php           # refuses a search string FreshRSS would have partly ignored
     ├── Continuation.php    # the signed, account- and order-bound paging cursor
     ├── UrlPolicy.php       # which URLs fetch_full_content may fetch
+    ├── Events.php          # optional catalogue, subscriptions and refresh hooks
+    ├── EventStore.php      # durable per-account subscription and outbox state
+    ├── EventWebhook.php    # callback verification and bounded signed delivery
     └── Tools.php           # the five tools, on top of the FreshRSS DAOs
 ```
 
@@ -383,7 +444,26 @@ turn a stray `echo` into a mystery bug.
 * Anything memoised per process must be keyed by user or reset per request: `Server::serve()` calls
   `FreshMcp_Tools::reset()` because a PHP worker lives on to serve the next account.
 
+### Event tests
+
+The added deterministic event state and signature checks run without network
+access. A separate integration fixture boots a disposable FreshRSS 1.31.1
+instance, tests both protocol modes and runs the real entry hooks with
+synthetic records. For example, from the checkout:
+
+```sh
+tar -cf - xExtension-MCP tests | docker run --rm -i --network none \
+  --entrypoint sh freshrss/freshrss:1.31.1 -c \
+  'mkdir /tmp/test && tar -xf - -C /tmp/test && cd /tmp/test && php tests/events.php && sh tests/events-integration.sh'
+```
+
+The fixture tests protocol discovery, denied callbacks, and post-commit
+queuing, not a live ChatGPT connection. Test a real authorized subscription
+in a non-production installation before enabling it on your main reader.
+
 ## Changelog
+
+**Unreleased** — opt-in MCP Events webhook subscriptions for new committed articles.
 
 **0.3.1** — fixes from a review.
 

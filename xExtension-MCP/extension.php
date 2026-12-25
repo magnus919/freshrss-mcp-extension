@@ -23,6 +23,10 @@ final class MCPExtension extends Minz_Extension {
 		parent::init();
 
 		$this->registerHook(Minz_HookType::ApiMisc, $this->handleApi(...));
+		if (FreshMcp_Events::available()) {
+			$this->registerHook(Minz_HookType::EntryBeforeInsert, FreshMcp_Events::beforeInsert(...));
+			$this->registerHook(Minz_HookType::FeedsAfterActualize, FreshMcp_Events::afterRefresh(...));
+		}
 	}
 
 	/**

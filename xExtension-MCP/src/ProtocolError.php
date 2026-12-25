@@ -76,6 +76,10 @@ final class FreshMcp_ProtocolError extends Exception implements JsonSerializable
 		return new self(self::INVALID_REQUEST, $message, 406);
 	}
 
+	public static function callback(string $message, string $reason): self {
+		return (new self(-32015, $message))->withData(['reason' => $reason]);
+	}
+
 	public static function internal(string $message): self {
 		return new self(self::INTERNAL_ERROR, $message, 500);
 	}

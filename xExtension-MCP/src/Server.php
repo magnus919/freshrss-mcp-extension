@@ -142,8 +142,8 @@ final class FreshMcp_Server {
 		}
 
 		$result = self::dispatch($method, $params, $version);
-		if (is_array($result)) {
-			$result = $version->decorate($result, self::identity());
+		if (is_array($result) || $version->isModern()) {
+			$result = $version->decorate((array) $result, self::identity());
 		}
 		FreshMcp_Http::sendJson(FreshMcp_Http::envelope($result, self::$id));
 	}
@@ -200,6 +200,16 @@ final class FreshMcp_Server {
 				}
 				// An empty object and not an empty list: a result is an object.
 				return new stdClass();
+			case 'events/list':
+			case 'events/subscribe':
+			case 'events/unsubscribe':
+				if (!FreshMcp_Events::available()) {
+					throw FreshMcp_ProtocolError::methodNotFound($method, $modern);
+				}
+				if ($method === 'events/list') {
+					return FreshMcp_Events::catalogue();
+				}
+				return FreshMcp_Events::subscription($params, $method === 'events/unsubscribe');
 			case 'tools/list':
 				$tools = ['tools' => FreshMcp_Tools::definitions()];
 				return $modern ? $tools + ['ttlMs' => self::CATALOGUE_TTL_MS, 'cacheScope' => self::CATALOGUE_SCOPE] : $tools;
@@ -218,7 +228,7 @@ final class FreshMcp_Server {
 	private static function discoverResult(): array {
 		return [
 			'supportedVersions' => FreshMcp_ProtocolVersion::SUPPORTED,
-			'capabilities' => ['tools' => ['listChanged' => false]],
+			'capabilities' => ['tools' => ['listChanged' => false]] + FreshMcp_Events::capabilities(),
 			'_meta' => [FreshMcp_ProtocolVersion::META_SERVER_INFO => self::identity()],
 			'instructions' => self::INSTRUCTIONS,
 			'ttlMs' => self::CATALOGUE_TTL_MS,
@@ -239,7 +249,7 @@ final class FreshMcp_Server {
 			. ' under ' . $version->value);
 		return [
 			'protocolVersion' => $version->value,
-			'capabilities' => ['tools' => ['listChanged' => false]],
+			'capabilities' => ['tools' => ['listChanged' => false]] + FreshMcp_Events::capabilities(),
 			'serverInfo' => self::identity(),
 			'instructions' => self::INSTRUCTIONS,
 		];
@@ -283,6 +293,12 @@ final class FreshMcp_Server {
 
 		$name = self::mirroredName($method, $params);
 		if ($name === null) {
+			if (in_array($method, ['events/subscribe', 'events/unsubscribe'], true)) {
+				$header = FreshMcp_Http::header('Mcp-Name');
+				if ($header !== '' && self::decodeHeaderValue($header) !== ($params['name'] ?? null)) {
+					throw FreshMcp_ProtocolError::headerMismatch('Mcp-Name does not match the requested event.');
+				}
+			}
 			return;
 		}
 		$declared = FreshMcp_Http::header('Mcp-Name');
